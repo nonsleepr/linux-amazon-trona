@@ -158,16 +158,27 @@ static int ft8201ab_unprepare(struct drm_panel *panel)
 }
 
 static const struct drm_display_mode ft8201ab_mode = {
-	/* 994 Mbps per lane like the vendor's 497 MHz DSI clock, ~63 Hz */
+	/*
+	 * 994 Mbps per lane like the vendor's 497 MHz DSI clock.
+	 *
+	 * The horizontal blanking is sized so that the DSI host can hide its
+	 * HS/LP/HS lane transition (about 218 bytes with these D-PHY timings)
+	 * inside the porches, see mtk_dsi_config_vdo_timing_per_line_lp().
+	 * With the 22 pixels the vendor mode has, the host cannot and
+	 * stretches every line by the transition ("HFP + HBP less than d-phy"),
+	 * which made the panel run at 59.55 Hz while the mode said 63.3 Hz.
+	 * A line now takes 3 * htotal + ~16 bytes on the wire, so the 60.00 Hz
+	 * the panel really scans out shows as 60.26 Hz in the mode.
+	 */
 	.clock = 165670,
 	.hdisplay = 1200,
-	.hsync_start = 1200 + 8,
-	.hsync_end = 1200 + 8 + 6,
-	.htotal = 1200 + 8 + 6 + 8,
+	.hsync_start = 1200 + 39,
+	.hsync_end = 1200 + 39 + 4,
+	.htotal = 1200 + 39 + 4 + 52,
 	.vdisplay = 1920,
-	.vsync_start = 1920 + 205,
-	.vsync_end = 1920 + 205 + 6,
-	.vtotal = 1920 + 205 + 6 + 10,
+	.vsync_start = 1920 + 187,
+	.vsync_end = 1920 + 187 + 6,
+	.vtotal = 1920 + 187 + 6 + 10,
 	.width_mm = 135,
 	.height_mm = 217,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
