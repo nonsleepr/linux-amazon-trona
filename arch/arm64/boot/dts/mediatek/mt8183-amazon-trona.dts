@@ -501,6 +501,20 @@
 };
 
 /*
+ * Nothing in this DT names these two LDOs as a supply, so the regulator core
+ * treats them as unused and switches them off 30 s after boot once
+ * regulator_ignore_unused is gone. With them off the accelerometer fails
+ * ("stk8ba50 1-0018: failed to change sensor mode", every 0.7 s).
+ */
+&mt6358_vio28_reg {
+	regulator-always-on;
+};
+
+&mt6358_vaux18_reg {
+	regulator-always-on;
+};
+
+/*
  * Volume keys, wired as "direct keys": KPCOL0/KPCOL1 against row 0, which
  * is a GPIO held low rather than KPROW0 (as LK sets it up). The MT6358
  * power key is reported by mtk-pmic-keys.
