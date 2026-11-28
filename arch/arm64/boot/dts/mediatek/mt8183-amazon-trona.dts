@@ -985,6 +985,25 @@
 };
 
 /*
+ * The other MDP3 blocks on the DISP power domain only bind through the MDP3
+ * driver, which is off above, and the dither has no driver at all. Left
+ * enabled, each keeps an unbound consumer link to the SPM power controller,
+ * whose sync_state() then never runs: genpd keeps every domain the
+ * bootloader left on (cam, isp, vdec, venc, vpu) powered forever.
+ */
+&{/soc/dma-controller@14005000} {
+	status = "disabled";
+};
+
+&{/soc/mdp3-wdma@14006000} {
+	status = "disabled";
+};
+
+&dither0 {
+	/delete-property/ power-domains;
+};
+
+/*
  * SSPM mailbox 3: the MCDI controller that powers CPUs down for PSCI idle
  * states. The vendor TF-A needs the kernel to set it up, or a CPU entering
  * a power-down idle state hangs the system.
