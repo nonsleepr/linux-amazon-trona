@@ -27,6 +27,10 @@ struct panfrost_job {
 	__u32 requirements;
 	__u32 flush_id;
 
+	/* Submitter, kept only to name the owner of a faulting job */
+	pid_t pid;
+	char comm[TASK_COMM_LEN];
+
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;
 	u32 bo_count;

@@ -328,6 +328,8 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	kref_init(&job->refcount);
 
 	job->pfdev = pfdev;
+	job->pid = task_tgid_nr(current);
+	get_task_comm(job->comm, current);
 	job->jc = args->jc;
 	job->requirements = args->requirements;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
