@@ -158,12 +158,21 @@ static int ft8201ab_unprepare(struct drm_panel *panel)
 }
 
 static const struct drm_display_mode ft8201ab_mode = {
-	/* 994 Mbps per lane like the vendor's 497 MHz DSI clock, ~63 Hz */
+	/*
+	 * 994 Mbps per lane like the vendor's 497 MHz DSI clock.
+	 *
+	 * The horizontal blanking is sized so that the DSI host can hide its
+	 * HS/LP/HS lane transition (about 218 bytes with these D-PHY timings)
+	 * inside the porches, see mtk_dsi_config_vdo_timing_per_line_lp().
+	 * The vendor's 22 pixels are too few ("HFP + HBP less than d-phy").
+	 * The vertical timing stays the vendor's: the in-cell touch scan
+	 * follows the display timing.
+	 */
 	.clock = 165670,
 	.hdisplay = 1200,
-	.hsync_start = 1200 + 8,
-	.hsync_end = 1200 + 8 + 6,
-	.htotal = 1200 + 8 + 6 + 8,
+	.hsync_start = 1200 + 39,
+	.hsync_end = 1200 + 39 + 4,
+	.htotal = 1200 + 39 + 4 + 52,
 	.vdisplay = 1920,
 	.vsync_start = 1920 + 205,
 	.vsync_end = 1920 + 205 + 6,
