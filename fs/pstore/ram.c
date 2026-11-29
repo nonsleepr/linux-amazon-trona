@@ -423,6 +423,21 @@ static int ramoops_pstore_erase(struct pstore_record *record)
 		prz = cxt->cprz;
 		break;
 	case PSTORE_TYPE_FTRACE:
+		if (cxt->flags & RAMOOPS_FLAG_FTRACE_PER_CPU) {
+			/*
+			 * The per-CPU zones are read as one combined record
+			 * (id 0), so erasing it has to clear all of them: only
+			 * zone 0 was, and the others kept reappearing, stale,
+			 * in every later boot's record.
+			 */
+			int i;
+
+			for (i = 0; i < cxt->max_ftrace_cnt; i++) {
+				persistent_ram_free_old(cxt->fprzs[i]);
+				persistent_ram_zap(cxt->fprzs[i]);
+			}
+			return 0;
+		}
 		if (record->id >= cxt->max_ftrace_cnt)
 			return -EINVAL;
 		prz = cxt->fprzs[record->id];
