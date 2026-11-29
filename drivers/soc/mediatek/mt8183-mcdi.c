@@ -81,6 +81,10 @@ static bool cluster_off = true;
 module_param(cluster_off, bool, 0444);
 MODULE_PARM_DESC(cluster_off, "Enable the cluster power-down idle states at boot (default: on)");
 
+static unsigned int max_down;
+module_param(max_down, uint, 0444);
+MODULE_PARM_DESC(max_down, "Most CPUs allowed in a power-down idle state at once, the others idle in WFI (default 0: no limit)");
+
 static bool cpu_off = true;
 module_param(cpu_off, bool, 0444);
 MODULE_PARM_DESC(cpu_off, "Enable the CPU power-down idle state at boot (default: on); off starts every state past WFI disabled, enable per CPU from sysfs");
@@ -244,8 +248,60 @@ static int __cpuidle mcdi_enter_cluster_state(struct cpuidle_device *dev,
 }
 
 /*
- * Wrap the cluster states of one CPU's cpuidle driver, and start the
- * states the module parameters turn off disabled from the user side
+ * MediaTek's TF-A saves every CPU's GIC redistributor state into one
+ * context shared by all CPUs (fixed upstream for mt8183 in TF-A commits
+ * 1943dc961b "save GICR context per core" and 9b66c5eba5, Nov 2026: "a
+ * core may end up restoring state that was saved by another core"), and
+ * the SSPM powers a cluster down once all its CPUs are. max_down=N keeps
+ * more than N CPUs from being in the PSCI power-down path at once: a slot
+ * is taken before the CPU asks for power-down and given back once it is
+ * back from it, i.e. after its restore is done; a CPU that doesn't get one
+ * idles in WFI (the cpuidle core accounts the state returned). N=1 means no
+ * two saves or restores can overlap, N=3 that no four-CPU cluster can be
+ * empty.
+ */
+static atomic_t mcdi_down = ATOMIC_INIT(0);
+
+static bool __cpuidle mcdi_down_get(void)
+{
+	if (atomic_inc_return_acquire(&mcdi_down) <= max_down)
+		return true;
+	atomic_dec(&mcdi_down);
+	return false;
+}
+
+static int __cpuidle mcdi_enter_cpu_state(struct cpuidle_device *dev,
+					  struct cpuidle_driver *drv, int idx)
+{
+	int ret;
+
+	if (!mcdi_down_get())
+		return mcdi_psci_enter(dev, drv, 0);
+
+	ret = mcdi_psci_enter(dev, drv, idx);
+	atomic_dec_return_release(&mcdi_down);
+
+	return ret;
+}
+
+static int __cpuidle mcdi_enter_cluster_state_limited(struct cpuidle_device *dev,
+						      struct cpuidle_driver *drv,
+						      int idx)
+{
+	int ret;
+
+	if (!mcdi_down_get())
+		return mcdi_psci_enter(dev, drv, 0);
+
+	ret = mcdi_enter_cluster_state(dev, drv, idx);
+	atomic_dec_return_release(&mcdi_down);
+
+	return ret;
+}
+
+/*
+ * Wrap the idle states of one CPU's cpuidle driver, and start the states
+ * the module parameters turn off disabled from the user side
  */
 static int mcdi_hook_cluster_states(unsigned int cpu)
 {
@@ -259,19 +315,25 @@ static int mcdi_hook_cluster_states(unsigned int cpu)
 	for (i = 1; i < drv->state_count; i++) {
 		struct cpuidle_state *state = &drv->states[i];
 		bool cluster = strstarts(state->name, "cluster-");
+		int (*wrapper)(struct cpuidle_device *, struct cpuidle_driver *, int);
 
-		if (cluster) {
-			if (state->enter != mcdi_enter_cluster_state) {
-				if (mcdi_psci_enter && state->enter != mcdi_psci_enter) {
-					pr_warn("CPU%u %s: unexpected enter callback\n",
-						cpu, state->name);
-					continue;
-				}
-				mcdi_psci_enter = state->enter;
-				WRITE_ONCE(state->enter, mcdi_enter_cluster_state);
+		if (cluster)
+			wrapper = max_down ? mcdi_enter_cluster_state_limited
+					   : mcdi_enter_cluster_state;
+		else
+			wrapper = max_down ? mcdi_enter_cpu_state : NULL;
+
+		if (wrapper && state->enter != wrapper) {
+			if (mcdi_psci_enter && state->enter != mcdi_psci_enter) {
+				pr_warn("CPU%u %s: unexpected enter callback\n",
+					cpu, state->name);
+				continue;
 			}
-			n++;
+			mcdi_psci_enter = state->enter;
+			WRITE_ONCE(state->enter, wrapper);
 		}
+		if (cluster)
+			n++;
 
 		if (!cpu_off || (cluster && !cluster_off))
 			dev->states_usage[i].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
@@ -415,6 +477,8 @@ static int __init mt8183_mcdi_cluster_init(void)
 			cluster_off && cpu_off ? "enabled" : "disabled (enable from sysfs)");
 	if (!cpu_off)
 		pr_info("CPU power-down idle states disabled (enable from sysfs)\n");
+	if (max_down)
+		pr_info("at most %u CPUs may power down at once\n", max_down);
 
 	mcdi_regset.base = mcdi_mbox;
 	debugfs_create_regset32("mailbox", 0400,
