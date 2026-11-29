@@ -80,6 +80,10 @@ static bool cluster_off = true;
 module_param(cluster_off, bool, 0444);
 MODULE_PARM_DESC(cluster_off, "Enable the cluster power-down idle states at boot (default: on)");
 
+static bool cpu_off = true;
+module_param(cpu_off, bool, 0444);
+MODULE_PARM_DESC(cpu_off, "Enable the CPU power-down idle state at boot (default: on); off starts every state past WFI disabled, enable per CPU from sysfs");
+
 /*
  * Cluster of each CPU and the CPUs of each cluster, from the topology at
  * boot: a dying CPU's own topology masks are already reset to just itself
@@ -238,7 +242,10 @@ static int __cpuidle mcdi_enter_cluster_state(struct cpuidle_device *dev,
 	return ret;
 }
 
-/* Wrap the cluster states of one CPU's cpuidle driver */
+/*
+ * Wrap the cluster states of one CPU's cpuidle driver, and start the
+ * states the module parameters turn off disabled from the user side
+ */
 static int mcdi_hook_cluster_states(unsigned int cpu)
 {
 	struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
@@ -250,23 +257,23 @@ static int mcdi_hook_cluster_states(unsigned int cpu)
 
 	for (i = 1; i < drv->state_count; i++) {
 		struct cpuidle_state *state = &drv->states[i];
+		bool cluster = strstarts(state->name, "cluster-");
 
-		if (!strstarts(state->name, "cluster-"))
-			continue;
-
-		if (state->enter != mcdi_enter_cluster_state) {
-			if (mcdi_psci_enter && state->enter != mcdi_psci_enter) {
-				pr_warn("CPU%u %s: unexpected enter callback\n",
-					cpu, state->name);
-				continue;
+		if (cluster) {
+			if (state->enter != mcdi_enter_cluster_state) {
+				if (mcdi_psci_enter && state->enter != mcdi_psci_enter) {
+					pr_warn("CPU%u %s: unexpected enter callback\n",
+						cpu, state->name);
+					continue;
+				}
+				mcdi_psci_enter = state->enter;
+				WRITE_ONCE(state->enter, mcdi_enter_cluster_state);
 			}
-			mcdi_psci_enter = state->enter;
-			WRITE_ONCE(state->enter, mcdi_enter_cluster_state);
+			n++;
 		}
 
-		if (!cluster_off)
+		if (!cpu_off || (cluster && !cluster_off))
 			dev->states_usage[i].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
-		n++;
 	}
 
 	return n;
@@ -315,8 +322,13 @@ static int __init mt8183_mcdi_init(void)
 		return -ENOMEM;
 
 	cpu_latency_qos_add_request(&mcdi_qos, PM_QOS_DEFAULT_VALUE);
-	/* No cluster states until their enter callbacks are wrapped */
-	cpu_latency_qos_add_request(&mcdi_boot_qos, MCDI_NO_CLUSTER_LATENCY_US);
+	/*
+	 * No cluster states until their enter callbacks are wrapped, and no
+	 * idle states at all until the user-side disable is in place when
+	 * cpu_off=0 (a zero limit keeps the CPUs in WFI)
+	 */
+	cpu_latency_qos_add_request(&mcdi_boot_qos,
+				    cpu_off ? MCDI_NO_CLUSTER_LATENCY_US : 0);
 
 	cpus_read_lock();
 	for (cpu = 0; cpu < MCDI_NR_CPUS; cpu++) {
@@ -380,7 +392,9 @@ static int __init mt8183_mcdi_cluster_init(void)
 
 	if (n)
 		pr_info("cluster power-down: %d idle states, %s\n", n,
-			cluster_off ? "enabled" : "disabled (enable from sysfs)");
+			cluster_off && cpu_off ? "enabled" : "disabled (enable from sysfs)");
+	if (!cpu_off)
+		pr_info("CPU power-down idle states disabled (enable from sysfs)\n");
 
 	mcdi_regset.base = mcdi_mbox;
 	debugfs_create_regset32("mailbox", 0400,
