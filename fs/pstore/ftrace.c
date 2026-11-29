@@ -153,12 +153,21 @@ static struct dentry *pstore_ftrace_dir;
 
 void pstore_register_ftrace(void)
 {
+	bool on = record_ftrace;
+
 	if (!psinfo->write)
 		return;
 
 	pstore_ftrace_dir = debugfs_create_dir("pstore", NULL);
 
-	pstore_set_ftrace_enabled(record_ftrace);
+	/*
+	 * record_ftrace=1 on the command line only says that recording is
+	 * wanted: pstore_set_ftrace_enabled() returns early when its argument
+	 * equals the current state, so start from "off" or the ops would never
+	 * be registered while the debugfs knob reads 1.
+	 */
+	record_ftrace = false;
+	pstore_set_ftrace_enabled(on);
 
 	debugfs_create_file("record_ftrace", 0600, pstore_ftrace_dir, NULL,
 			    &pstore_knob_fops);
