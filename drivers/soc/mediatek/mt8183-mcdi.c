@@ -49,6 +49,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_qos.h>
+#include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/topology.h>
@@ -299,6 +300,24 @@ static struct notifier_block mcdi_pm_nb = {
 };
 
 /*
+ * Nothing needs a CPU powered down once the system is going down: keep
+ * every CPU in WFI, and wait for the controller to have powered the
+ * sleeping ones back up, so the reset (or the next kernel after kexec)
+ * never has to wake one the controller considers off.
+ */
+static int mcdi_reboot_notifier(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	mcdi_hold();
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mcdi_reboot_nb = {
+	.notifier_call = mcdi_reboot_notifier,
+};
+
+/*
  * Before device_initcall, where cpuidle-psci registers the idle states:
  * the mailbox has to be set up before any CPU enters one.
  */
@@ -369,6 +388,7 @@ static int __init mt8183_mcdi_init(void)
 	}
 
 	register_pm_notifier(&mcdi_pm_nb);
+	register_reboot_notifier(&mcdi_reboot_nb);
 
 	pr_info("available CPUs %#x published to the MCDI controller\n",
 		readl(mcdi_mbox + MCDI_AVAIL_CPU_MASK));
