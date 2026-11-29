@@ -44,10 +44,14 @@
 #include <linux/debugfs.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/iopoll.h>
+#include <linux/irqchip/arm-gic-v3.h>
 #include <linux/moduleparam.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/panic_notifier.h>
 #include <linux/pm_qos.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
@@ -380,6 +384,92 @@ static struct notifier_block mcdi_reboot_nb = {
 };
 
 /*
+ * What a CPU that never comes back from a power-down state looks like from
+ * outside: the SSPM's view (the mailbox) and the GIC's (that CPU's
+ * redistributor, which another CPU can read). Printed from the panic path,
+ * so a hang that is turned into a panic saves them. Each redistributor line
+ * is printed before it is read, so a read that hangs shows where.
+ */
+static void __iomem *mcdi_rd[MCDI_NR_CPUS];
+
+static void mcdi_map_redistributors(void)
+{
+	struct device_node *gic = of_find_compatible_node(NULL, NULL, "arm,gic-v3");
+	void __iomem *rd, *end;
+	struct resource res;
+	u32 stride = 0;
+	unsigned int cpu;
+
+	if (!gic)
+		return;
+	of_property_read_u32(gic, "redistributor-stride", &stride);
+	if (of_address_to_resource(gic, 1, &res)) {
+		of_node_put(gic);
+		return;
+	}
+	rd = of_iomap(gic, 1);
+	of_node_put(gic);
+	end = rd + resource_size(&res);
+
+	while (rd && rd + SZ_128K <= end) {
+		u64 typer = lo_hi_readq(rd + GICR_TYPER);
+
+		for_each_possible_cpu(cpu) {
+			struct device_node *cn = of_get_cpu_node(cpu, NULL);
+			u64 hwid = cn ? of_get_cpu_hwid(cn, 0) : ~0ULL;
+
+			of_node_put(cn);
+			if (cpu < MCDI_NR_CPUS &&
+			    typer >> 32 == ((hwid & GENMASK_ULL(23, 0)) |
+					    (hwid >> 32 & 0xff) << 24))
+				mcdi_rd[cpu] = rd;
+		}
+		if (typer & GICR_TYPER_LAST)
+			break;
+		rd += stride ?: ((typer & GICR_TYPER_VLPIS) ? SZ_256K : SZ_128K);
+	}
+}
+
+static int mcdi_panic_notifier(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	unsigned int cpu;
+	int i;
+
+	pr_emerg("panic: mailbox\n");
+	for (i = 0; i < MCDI_MBOX_SLOTS; i++)
+		pr_emerg("  %s = %#x\n", mcdi_regs[i].name,
+			 readl(mcdi_mbox + mcdi_regs[i].offset));
+
+	for (cpu = 0; cpu < MCDI_NR_CPUS; cpu++) {
+		void __iomem *rd = mcdi_rd[cpu], *sgi;
+
+		if (!rd)
+			continue;
+		sgi = rd + SZ_64K;
+		pr_emerg("panic: GICR of CPU%u (online %d)\n", cpu, cpu_online(cpu));
+		pr_emerg("  CTLR %#x WAKER %#x\n", readl(rd + GICR_CTLR),
+			 readl(rd + GICR_WAKER));
+		pr_emerg("  IGROUPR0 %#x IGRPMODR0 %#x ISENABLER0 %#x ISPENDR0 %#x ISACTIVER0 %#x\n",
+			 readl(sgi + GICR_IGROUPR0), readl(sgi + GICR_IGRPMODR0),
+			 readl(sgi + GICR_ISENABLER0), readl(sgi + GICR_ISPENDR0),
+			 readl(sgi + GICR_ISACTIVER0));
+		pr_emerg("  ICFGR0 %#x ICFGR1 %#x IPRIORITYR0-7 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 readl(sgi + GICR_ICFGR0), readl(sgi + GICR_ICFGR0 + 4),
+			 readl(sgi + GICR_IPRIORITYR0), readl(sgi + GICR_IPRIORITYR0 + 4),
+			 readl(sgi + GICR_IPRIORITYR0 + 8), readl(sgi + GICR_IPRIORITYR0 + 12),
+			 readl(sgi + GICR_IPRIORITYR0 + 16), readl(sgi + GICR_IPRIORITYR0 + 20),
+			 readl(sgi + GICR_IPRIORITYR0 + 24), readl(sgi + GICR_IPRIORITYR0 + 28));
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mcdi_panic_nb = {
+	.notifier_call = mcdi_panic_notifier,
+};
+
+/*
  * Before device_initcall, where cpuidle-psci registers the idle states:
  * the mailbox has to be set up before any CPU enters one.
  */
@@ -479,6 +569,9 @@ static int __init mt8183_mcdi_cluster_init(void)
 		pr_info("CPU power-down idle states disabled (enable from sysfs)\n");
 	if (max_down)
 		pr_info("at most %u CPUs may power down at once\n", max_down);
+
+	mcdi_map_redistributors();
+	atomic_notifier_chain_register(&panic_notifier_list, &mcdi_panic_nb);
 
 	mcdi_regset.base = mcdi_mbox;
 	debugfs_create_regset32("mailbox", 0400,
