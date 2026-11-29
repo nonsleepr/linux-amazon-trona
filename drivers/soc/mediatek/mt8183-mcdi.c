@@ -41,6 +41,7 @@
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpuidle.h>
+#include <linux/debugfs.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -55,12 +56,14 @@
 #define MTK_SIP_POWER_DOWN_CLUSTER	0xc2000215
 #define MTK_SIP_POWER_DOWN_CORE		0xc2000218
 
-/* Mailbox slots, 32 bits each */
+/* Mailbox slots, 32 bits each; the DT window covers the first 16 */
 #define MCDI_CLUSTER_CAN_POWER_OFF(c)	((0 + (c)) * 4)
 #define MCDI_BUCK_POWER_OFF_MASK	(2 * 4)
 #define MCDI_AVAIL_CPU_MASK		(7 * 4)
 #define MCDI_CPU_CLUSTER_PWR_STAT	(8 * 4)
 #define MCDI_CPU_ISOLATION_MASK		(12 * 4)
+
+#define MCDI_MBOX_SLOTS			16
 
 #define MCDI_NR_CPUS			8
 #define MCDI_NR_CLUSTERS		2
@@ -87,6 +90,44 @@ static struct cpumask mcdi_cluster_cpus[MCDI_NR_CLUSTERS];
 static atomic_t mcdi_cluster_idle[MCDI_NR_CLUSTERS];
 static int (*mcdi_psci_enter)(struct cpuidle_device *dev,
 			      struct cpuidle_driver *drv, int idx);
+
+/* Slot names from MediaTek's TF-A (plat/mediatek/mt8183/include/sspm_reg.h) */
+static const struct debugfs_reg32 mcdi_regs[MCDI_MBOX_SLOTS] = {
+	{ "cluster0_can_power_off", 0 * 4 },
+	{ "cluster1_can_power_off", 1 * 4 },
+	{ "buck_power_off_mask", 2 * 4 },
+	{ "cluster0_atf_action_done", 3 * 4 },
+	{ "cluster1_atf_action_done", 4 * 4 },
+	{ "bootaddr", 5 * 4 },
+	{ "pause_action", 6 * 4 },
+	{ "avail_cpu_mask", 7 * 4 },
+	{ "cpu_cluster_pwr_stat", 8 * 4 },
+	{ "action_stat", 9 * 4 },
+	{ "cluster0_cnt", 10 * 4 },
+	{ "cluster1_cnt", 11 * 4 },
+	{ "cpu_isolation_mask", 12 * 4 },
+	{ "pause_ack", 13 * 4 },
+	{ "pending_on_event", 14 * 4 },
+	{ "prof_cmd", 15 * 4 },
+};
+static struct debugfs_regset32 mcdi_regset = {
+	.regs = mcdi_regs,
+	.nregs = MCDI_MBOX_SLOTS,
+};
+
+/* One line per non-zero slot, so a stale value from before this kernel shows */
+static void mcdi_log_mailbox(const char *when)
+{
+	int i;
+
+	for (i = 0; i < MCDI_MBOX_SLOTS; i++) {
+		u32 val = readl(mcdi_mbox + mcdi_regs[i].offset);
+
+		if (val)
+			pr_info("mailbox %s: %s = %#x\n", when,
+				mcdi_regs[i].name, val);
+	}
+}
 
 static void mcdi_publish_online_cpus(void)
 {
@@ -258,7 +299,7 @@ static int __init mt8183_mcdi_init(void)
 {
 	struct device_node *np;
 	unsigned int cpu;
-	int ret;
+	int c, ret;
 
 	np = of_find_compatible_node(NULL, NULL, "mediatek,mt8183-mcdi-mbox");
 	if (!np)
@@ -289,6 +330,14 @@ static int __init mt8183_mcdi_init(void)
 		cpumask_set_cpu(cpu, &mcdi_cluster_cpus[cluster]);
 	}
 
+	mcdi_log_mailbox("at init");
+
+	/*
+	 * A previous kernel (kexec, or a reset that leaves the SSPM running)
+	 * can leave a cluster flagged as allowed to power off.
+	 */
+	for (c = 0; c < MCDI_NR_CLUSTERS; c++)
+		writel(0, mcdi_mbox + MCDI_CLUSTER_CAN_POWER_OFF(c));
 	writel(0, mcdi_mbox + MCDI_CPU_ISOLATION_MASK);
 	writel(0, mcdi_mbox + MCDI_BUCK_POWER_OFF_MASK);
 	mcdi_publish_online_cpus();
@@ -332,6 +381,11 @@ static int __init mt8183_mcdi_cluster_init(void)
 	if (n)
 		pr_info("cluster power-down: %d idle states, %s\n", n,
 			cluster_off ? "enabled" : "disabled (enable from sysfs)");
+
+	mcdi_regset.base = mcdi_mbox;
+	debugfs_create_regset32("mailbox", 0400,
+				debugfs_create_dir("mt8183-mcdi", NULL),
+				&mcdi_regset);
 	return 0;
 }
 late_initcall(mt8183_mcdi_cluster_init);
