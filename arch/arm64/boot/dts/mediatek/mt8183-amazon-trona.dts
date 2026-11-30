@@ -35,6 +35,7 @@
 
 	aliases {
 		mmc0 = &mmc0;
+		mmc1 = &mmc1;
 		serial0 = &uart0;
 	};
 
@@ -697,6 +698,51 @@
 	status = "okay";
 };
 
+/*
+ * microSD slot. mmc1 is the SoC's second, identical MSDC controller
+ * (mtk-sd.c, same driver as mmc0); it was never wired up here even though
+ * the device has a real, dedicated microSDXC slot (confirmed against the
+ * public spec sheet, independent of this unit).
+ *
+ * cd-gpios, vmmc-supply and vqmmc-supply below come from Amazon's own
+ * factory DTB (decompiled from the stock boot.img backed up before the
+ * bootloader unlock, "dvt" revision = this unit's revision): msdc1 there
+ * is status "okay" with cd-gpios = <&pio 3 ...>, vmmc-supply resolving to
+ * the MT6358 "vmch" LDO and vqmmc-supply to "vmc" (both already defined in
+ * mt6358.dtsi with voltage ranges that already match the vendor's numbers,
+ * no overrides needed). Cross-checked: the same vendor DTB's touch-reset
+ * line (tp_rst_gpio = <&pio 2 ...>) matches what's already live in this
+ * file (touch-reset-gpios = <&pio 2 ...>), so the GPIO numbering lines up
+ * 1:1 between the vendor tree and this one.
+ *
+ * The vendor DT's own msdc1 pinctrl only sets drive-strength (no pinmux
+ * property at all), so it does not tell us which GPIOs carry the MSDC1
+ * signals. Used instead: GPIO29/30/31/32/33/34, the fixed MSDC1 pin group
+ * on the MT8183 package itself (confirmed identical across three
+ * independent mainline MT8183 boards also in this tree -- kukui, evb and
+ * pumpkin -- so it is SoC-fixed, not board routing).
+ *
+ * NOT verified on hardware yet: the cd-gpios polarity (GPIO_ACTIVE_LOW is
+ * the common case for a normally-open SD cd switch, but the vendor DTB's
+ * own flag cell for this property is ambiguous against its separate
+ * legacy "cd_level" field) and whether vmch/vmc are actually populated on
+ * this board revision. See wiki devices/fire-hd10-trona/microsd-mmc1.
+ */
+&mmc1 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_uhs>;
+	bus-width = <4>;
+	max-frequency = <200000000>;
+	cap-sd-highspeed;
+	cd-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+	vmmc-supply = <&mt6358_vmch_reg>;
+	vqmmc-supply = <&mt6358_vmc_reg>;
+	assigned-clocks = <&topckgen CLK_TOP_MUX_MSDC30_1>;
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
+	status = "okay";
+};
+
 /* AVDD for the codec's own analog output stage (the speaker/HP path). */
 &mt6358codec {
 	Avdd-supply = <&mt6358_vaud28_reg>;
@@ -890,6 +936,49 @@
 			pinmux = <PINMUX_GPIO133__FUNC_MSDC0_RSTB>;
 			drive-strength = <MTK_DRIVE_14mA>;
 			mediatek,pull-up-adv = <01>;
+		};
+	};
+
+	/*
+	 * microSD (mmc1). GPIO29/30/31/32/33/34 are the MT8183 package's fixed
+	 * MSDC1 pin group (see the &mmc1 comment above); the drive-strength
+	 * and pull settings follow the kukui/evb/pumpkin reference boards.
+	 */
+	mmc1_pins_default: mmc1-pins-default {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO31__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO32__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO34__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO33__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO30__FUNC_MSDC1_DAT3>;
+			input-enable;
+			mediatek,pull-up-adv = <2>;
+		};
+
+		pins_clk {
+			pinmux = <PINMUX_GPIO29__FUNC_MSDC1_CLK>;
+			input-enable;
+			mediatek,pull-down-adv = <2>;
+		};
+	};
+
+	mmc1_pins_uhs: mmc1-pins-uhs {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO31__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO32__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO34__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO33__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO30__FUNC_MSDC1_DAT3>;
+			drive-strength = <MTK_DRIVE_6mA>;
+			input-enable;
+			mediatek,pull-up-adv = <2>;
+		};
+
+		pins_clk {
+			pinmux = <PINMUX_GPIO29__FUNC_MSDC1_CLK>;
+			drive-strength = <MTK_DRIVE_8mA>;
+			mediatek,pull-down-adv = <2>;
+			input-enable;
 		};
 	};
 
