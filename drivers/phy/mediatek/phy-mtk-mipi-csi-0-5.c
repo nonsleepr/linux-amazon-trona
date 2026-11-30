@@ -28,6 +28,7 @@ struct mtk_mipi_cdphy_port {
 	u32 type;
 	u32 mode;
 	u32 num_lanes;
+	bool two_d1c;	/* clock on lane 1 of side A (D0 = L0, CLK = L1, D1 = L2) */
 };
 
 enum PHY_TYPE {
@@ -113,6 +114,20 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
 			     RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+
+	/*
+	 * 2 data lanes and the clock on one side only, in the standard connector order
+	 * D0, CLK, D1 = CSIxA_L0, L1, L2: the clock is on lane 1, so only L1 runs in
+	 * clock mode (ChromeOS programs MIPI_RX_ANA00 base 0x100 for non-4D1C ports).
+	 */
+	if (port->two_d1c) {
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 1);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
+		mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 0);
+	}
 
 	/* Byte clock invert */
 	mtk_phy_update_field(base + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
@@ -228,6 +243,20 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 	if (IS_ERR(port->base))
 		return PTR_ERR(port->base);
 
+	/*
+	 * Optional: pad that carries the clock on side A. The hardware default
+	 * (and the only layout of the original 4D1C driver) is lane 2; a
+	 * 2-lane module wired D0, CLK, D1 uses lane 1.
+	 */
+	{
+		u32 clk_lane = 2;
+
+		of_property_read_u32(dev->of_node, "mediatek,clock-lane", &clk_lane);
+		if (clk_lane != 1 && clk_lane != 2)
+			return dev_err_probe(dev, -EINVAL, "mediatek,clock-lane must be 1 or 2\n");
+		port->two_d1c = clk_lane == 1;
+	}
+
 	ret = of_property_read_u32(dev->of_node, "num-lanes", &port->num_lanes);
 	if (ret) {
 		dev_err(dev, "Failed to read num-lanes property: %i\n", ret);
@@ -276,6 +305,7 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 
 static const struct of_device_id mtk_mipi_cdphy_of_match[] = {
 	{ .compatible = "mediatek,mt8365-csi-rx" },
+	{ .compatible = "mediatek,mt8183-csi-rx" },
 	{ /* sentinel */},
 };
 MODULE_DEVICE_TABLE(of, mtk_mipi_cdphy_of_match);
