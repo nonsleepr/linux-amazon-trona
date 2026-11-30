@@ -56,7 +56,8 @@ struct v4l2_subdev_stream_config {
  * 'v4l2_subdev_enable_streams_api' to 1 below.
  */
 
-static bool v4l2_subdev_enable_streams_api;
+/* libcamera needs the routing/streams ioctls to follow the CSI receiver's internal routes. */
+static bool v4l2_subdev_enable_streams_api = true;
 #endif
 
 /*
