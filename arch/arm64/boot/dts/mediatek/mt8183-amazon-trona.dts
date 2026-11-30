@@ -1211,3 +1211,228 @@
 &uart0 {
 	status = "okay";
 };
+
+/*
+ * Cameras. Rear: SK Hynix HI556 (5 MP, 2 lanes) on i2c2; front: OmniVision
+ * OV02B (2 MP, 1 lane) on i2c4. Both go through the SoC's SENINF (CSI-2
+ * receiver) into CAMSV (raw capture to memory, no ISP): no CCU firmware.
+ * Wiring from Amazon's vendor DTB / imgsensor_cfg_table.c; the sensor IDs
+ * and the CSI lane layout were read and swept on the device.
+ */
+/ {
+	/*
+	 * AVDD of the rear sensor. Production boards feed it from vcama2
+	 * directly; the GPIO22 switch is the early-board variant. Kept as it was
+	 * during bring-up (harmless: it only gates the same rail).
+	 */
+	cam0_avdd: regulator-cam0-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 22 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&mt6358_vcama2_reg>;
+	};
+};
+
+&pio {
+	cam0_pins: cam0-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK0>;
+		};
+	};
+
+	cam1_pins: cam1-pins {
+		pins-mclk {
+			pinmux = <PINMUX_GPIO100__FUNC_CMMCLK1>;
+		};
+	};
+};
+
+/*
+ * i2c2/i2c4: the boot firmware leaves them in multi-channel mode for the camera
+ * control unit; the property makes i2c-mt65xx leave that mode (SiP call, bus
+ * id) and use the FIFO for short transfers.
+ */
+&i2c2 {
+	clock-frequency = <400000>;
+	amazon,i2c-multi-channel-id = <2>;
+	status = "okay";
+
+	camera@20 {
+		compatible = "hynix,hi556";
+		reg = <0x20>;
+		clocks = <&topckgen CLK_TOP_MUX_CAMTG>;
+		clock-names = "clk";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_CAMTG>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVP_192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam0_pins>;
+		avdd-supply = <&cam0_avdd>;
+		dovdd-supply = <&mt6358_vcamio_reg>;
+		dvdd-supply = <&mt6358_vrf12_reg>;
+		reset-gpios = <&pio 101 GPIO_ACTIVE_LOW>;
+
+		port {
+			hi556_ep: endpoint {
+				remote-endpoint = <&seninf_in0_ep>;
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <440000000>;
+			};
+		};
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	amazon,i2c-multi-channel-id = <4>;
+	status = "okay";
+
+	camera@3c {
+		compatible = "ovti,ov02b10";
+		reg = <0x3c>;
+		clocks = <&topckgen CLK_TOP_MUX_CAMTG2>;
+		clock-names = "xvclk";
+		assigned-clocks = <&topckgen CLK_TOP_MUX_CAMTG2>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVP_192M_D8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_pins>;
+		avdd-supply = <&mt6358_vcama1_reg>;
+		dovdd-supply = <&mt6358_vcamio_reg>;
+		reset-gpios = <&pio 102 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio 98 GPIO_ACTIVE_LOW>;
+
+		port {
+			ov02b10_ep: endpoint {
+				remote-endpoint = <&seninf_in1_ep>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <330000000>;
+			};
+		};
+	};
+};
+
+&{/soc} {
+	/* CSI0: rear camera, 2 lanes on side A: D0 = L0, CLK = L1, D1 = L2 */
+	mipi_csi0: phy@11c80000 {
+		compatible = "mediatek,mt8183-csi-rx";
+		reg = <0 0x11c80000 0 0x2000>;
+		num-lanes = <4>;
+		mediatek,clock-lane = <1>;
+		#phy-cells = <1>;
+	};
+
+	/* CSI1: front camera, 1 lane: D0 = L1, CLK = L2 */
+	mipi_csi1: phy@11c82000 {
+		compatible = "mediatek,mt8183-csi-rx";
+		reg = <0 0x11c82000 0 0x2000>;
+		num-lanes = <4>;
+		phy-type = <PHY_TYPE_DPHY>;
+		#phy-cells = <0>;
+	};
+
+	seninf: seninf@1a040000 {
+		compatible = "mediatek,mt8183-seninf";
+		reg = <0 0x1a040000 0 0x8000>;
+		interrupts = <GIC_SPI 251 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&camsys CLK_CAM_SENINF>, <&topckgen CLK_TOP_MUX_SENINF>;
+		clock-names = "camsys", "top_mux";
+		/* the bootloader leaves this mux on 208 MHz, too slow for 880 Mbps lanes */
+		assigned-clocks = <&topckgen CLK_TOP_MUX_SENINF>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D2_D2>;
+		power-domains = <&spm MT8183_POWER_DOMAIN_CAM>;
+		phys = <&mipi_csi0 PHY_TYPE_DPHY>, <&mipi_csi1>;
+		phy-names = "csi0", "csi1";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				seninf_in0_ep: endpoint {
+					remote-endpoint = <&hi556_ep>;
+					clock-lanes = <1>;
+					data-lanes = <0 2>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				seninf_in1_ep: endpoint {
+					remote-endpoint = <&ov02b10_ep>;
+					clock-lanes = <2>;
+					data-lanes = <1>;
+				};
+			};
+
+			port@4 {
+				reg = <4>;
+				seninf_out0_ep: endpoint {
+					remote-endpoint = <&camsv1_ep>;
+				};
+			};
+
+			port@5 {
+				reg = <5>;
+				seninf_out1_ep: endpoint {
+					remote-endpoint = <&camsv2_ep>;
+				};
+			};
+		};
+	};
+
+	camsv1: camsv@1a050000 {
+		compatible = "mediatek,mt8183-camsv";
+		reg = <0 0x1a050510 0 0x40>,	/* top */
+		      <0 0x1a050020 0 0x28>,	/* IMGO */
+		      <0 0x1a050220 0 0x90>;	/* TG */
+		interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&camsys CLK_CAM_CAM>, <&camsys CLK_CAM_CAMTG>,
+			 <&camsys CLK_CAM_CAMSV0>;
+		clock-names = "cam", "camtg", "camsv";
+		/* larb6: which port the CAMSV write DMA uses is not known, all are in one M4U domain */
+		iommus = <&iommu M4U_PORT_CAM_SOCO>, <&iommu M4U_PORT_CAM_SOC1>,
+			 <&iommu M4U_PORT_CAM_SOC2>, <&iommu M4U_PORT_CAM_IMGO>;
+		power-domains = <&spm MT8183_POWER_DOMAIN_CAM>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				camsv1_ep: endpoint {
+					remote-endpoint = <&seninf_out0_ep>;
+				};
+			};
+		};
+	};
+
+	camsv2: camsv@1a051000 {
+		compatible = "mediatek,mt8183-camsv";
+		reg = <0 0x1a051510 0 0x40>,
+		      <0 0x1a051020 0 0x28>,
+		      <0 0x1a051220 0 0x90>;
+		interrupts = <GIC_SPI 259 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&camsys CLK_CAM_CAM>, <&camsys CLK_CAM_CAMTG>,
+			 <&camsys CLK_CAM_CAMSV1>;
+		clock-names = "cam", "camtg", "camsv";
+		iommus = <&iommu M4U_PORT_CAM_SOCO>, <&iommu M4U_PORT_CAM_SOC1>,
+			 <&iommu M4U_PORT_CAM_SOC2>, <&iommu M4U_PORT_CAM_IMGO>;
+		power-domains = <&spm MT8183_POWER_DOMAIN_CAM>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				camsv2_ep: endpoint {
+					remote-endpoint = <&seninf_out1_ep>;
+				};
+			};
+		};
+	};
+};
