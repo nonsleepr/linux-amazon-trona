@@ -406,6 +406,7 @@ static const struct v4l2_ctrl_ops ov02b10_ctrl_ops = {
 
 static int ov02b10_initialize_controls(struct ov02b10 *s)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *handler = &s->ctrl_handler;
 	struct v4l2_ctrl *ctrl;
 	s64 pixel_rate = OV02B10_LINK_FREQ * 2 * OV02B10_DATA_LANES;
@@ -413,7 +414,7 @@ static int ov02b10_initialize_controls(struct ov02b10 *s)
 
 	do_div(pixel_rate, OV02B10_BITS_PER_SAMPLE);
 
-	ret = v4l2_ctrl_handler_init(handler, 8);
+	ret = v4l2_ctrl_handler_init(handler, 10);
 	if (ret)
 		return ret;
 	handler->lock = &s->mutex;
@@ -436,6 +437,15 @@ static int ov02b10_initialize_controls(struct ov02b10 *s)
 	v4l2_ctrl_new_std_menu_items(handler, &ov02b10_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(ov02b10_test_pattern_menu) - 1, 0, 0,
 				     ov02b10_test_pattern_menu);
+
+	/* camera orientation / rotation from the device tree (libcamera reads them) */
+	ret = v4l2_fwnode_device_parse(s->dev, &props);
+	if (!ret)
+		ret = v4l2_ctrl_new_fwnode_properties(handler, &ov02b10_ctrl_ops, &props);
+	if (ret) {
+		v4l2_ctrl_handler_free(handler);
+		return ret;
+	}
 
 	if (handler->error) {
 		ret = handler->error;
@@ -514,6 +524,25 @@ static int ov02b10_enum_frame_sizes(struct v4l2_subdev *sd, struct v4l2_subdev_s
 	fse->min_width = fse->max_width = OV02B10_WIDTH;
 	fse->min_height = fse->max_height = OV02B10_HEIGHT;
 	return 0;
+}
+
+static int ov02b10_get_selection(struct v4l2_subdev *sd, const struct v4l2_subdev_client_info *ci,
+				 struct v4l2_subdev_state *sd_state,
+				 struct v4l2_subdev_selection *sel)
+{
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+		sel->r.top = 0;
+		sel->r.left = 0;
+		sel->r.width = OV02B10_WIDTH;
+		sel->r.height = OV02B10_HEIGHT;
+		return 0;
+	}
+
+	return -EINVAL;
 }
 
 static int ov02b10_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state)
@@ -603,6 +632,7 @@ static const struct v4l2_subdev_pad_ops ov02b10_pad_ops = {
 	.enum_frame_size = ov02b10_enum_frame_sizes,
 	.get_fmt = ov02b10_get_fmt,
 	.set_fmt = ov02b10_set_fmt,
+	.get_selection = ov02b10_get_selection,
 };
 
 static const struct v4l2_subdev_ops ov02b10_subdev_ops = {

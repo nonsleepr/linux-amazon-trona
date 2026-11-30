@@ -854,12 +854,13 @@ static const struct v4l2_ctrl_ops hi556_ctrl_ops = {
 
 static int hi556_init_controls(struct hi556 *hi556)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	s64 exposure_max, h_blank;
 	int ret;
 
 	ctrl_hdlr = &hi556->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 10);
 	if (ret)
 		return ret;
 
@@ -910,6 +911,16 @@ static int hi556_init_controls(struct hi556 *hi556)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(hi556_test_pattern_menu) - 1,
 				     0, 0, hi556_test_pattern_menu);
+
+	/* camera orientation / rotation from the device tree (libcamera reads them) */
+	ret = v4l2_fwnode_device_parse(hi556->dev, &props);
+	if (!ret)
+		ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &hi556_ctrl_ops, &props);
+	if (ret) {
+		v4l2_ctrl_handler_free(ctrl_hdlr);
+		return ret;
+	}
+
 	if (ctrl_hdlr->error)
 		return ctrl_hdlr->error;
 
