@@ -19,8 +19,9 @@
 #define HI556_REG_VALUE_16BIT		2
 #define HI556_REG_VALUE_24BIT		3
 
-#define HI556_LINK_FREQ_437MHZ		437000000ULL
-#define HI556_MCLK			19200000
+/* trona: 24 MHz MCLK (CAMTG has no 19.2 MHz parent), PLL 0x0f30=0x6e25 -> 880 Mbps/lane */
+#define HI556_LINK_FREQ_437MHZ		440000000ULL
+#define HI556_MCLK			24000000
 #define HI556_DATA_LANES		2
 #define HI556_RGB_DEPTH			10
 
@@ -118,6 +119,12 @@ struct hi556_mode {
 	/* Sensor register settings for this resolution */
 	const struct hi556_reg_list reg_list;
 };
+
+#include "hi556_vendor_regs.h"
+
+static bool vendor_regs = true;
+module_param(vendor_regs, bool, 0644);
+MODULE_PARM_DESC(vendor_regs, "program the sensor with Amazon's register tables (2592x1944 only) instead of the mainline ones");
 
 #define to_hi556(_sd) container_of(_sd, struct hi556, sd)
 
@@ -285,7 +292,7 @@ static const struct hi556_reg mipi_data_rate_874mbps[] = {
 	{0x0b12, 0x004c},
 	{0x0b14, 0x4068},
 	{0x0b16, 0x0000},
-	{0x0f30, 0x5b15},
+	{0x0f30, 0x6e25},
 	{0x0f32, 0x7067},
 	{0x0954, 0x0009},
 	{0x0956, 0x0000},
@@ -351,7 +358,7 @@ static const struct hi556_reg mipi_data_rate_874mbps[] = {
 static const struct hi556_reg mode_2592x1944_regs[] = {
 	{0x0a00, 0x0000},
 	{0x0b0a, 0x8252},
-	{0x0f30, 0x5b15},
+	{0x0f30, 0x6e25},
 	{0x0f32, 0x7067},
 	{0x004a, 0x0100},
 	{0x004c, 0x0000},
@@ -396,7 +403,7 @@ static const struct hi556_reg mode_2592x1944_regs[] = {
 static const struct hi556_reg mode_2592x1444_regs[] = {
 	{0x0a00, 0x0000},
 	{0x0b0a, 0x8252},
-	{0x0f30, 0xe545},
+	{0x0f30, 0x6e25},
 	{0x0f32, 0x7067},
 	{0x004a, 0x0100},
 	{0x004c, 0x0000},
@@ -439,7 +446,7 @@ static const struct hi556_reg mode_2592x1444_regs[] = {
 static const struct hi556_reg mode_1296x972_regs[] = {
 	{0x0a00, 0x0000},
 	{0x0b0a, 0x8259},
-	{0x0f30, 0x5b15},
+	{0x0f30, 0x6e25},
 	{0x0f32, 0x7167},
 	{0x004a, 0x0100},
 	{0x004c, 0x0000},
@@ -484,7 +491,7 @@ static const struct hi556_reg mode_1296x972_regs[] = {
 static const struct hi556_reg mode_1296x722_regs[] = {
 	{0x0a00, 0x0000},
 	{0x0b0a, 0x8259},
-	{0x0f30, 0x5b15},
+	{0x0f30, 0x6e25},
 	{0x0f32, 0x7167},
 	{0x004a, 0x0100},
 	{0x004c, 0x0000},
@@ -1006,6 +1013,27 @@ static int hi556_start_streaming(struct hi556 *hi556)
 	if (ret)
 		return ret;
 
+	if (vendor_regs && hi556->cur_mode->width == HI556_PIXEL_ARRAY_WIDTH &&
+	    hi556->cur_mode->height == HI556_PIXEL_ARRAY_HEIGHT) {
+		const struct hi556_reg_list init = {
+			.num_of_regs = ARRAY_SIZE(hi556_vendor_init),
+			.regs = hi556_vendor_init,
+		};
+		const struct hi556_reg_list mode = {
+			.num_of_regs = ARRAY_SIZE(hi556_vendor_2592x1944),
+			.regs = hi556_vendor_2592x1944,
+		};
+
+		ret = hi556_write_reg_list(hi556, &init);
+		if (!ret)
+			ret = hi556_write_reg_list(hi556, &mode);
+		if (ret) {
+			dev_err(hi556->dev, "failed to set vendor registers\n");
+			return ret;
+		}
+		goto ctrls;
+	}
+
 	link_freq_index = hi556->cur_mode->link_freq_index;
 	reg_list = &link_freq_configs[link_freq_index].reg_list;
 	ret = hi556_write_reg_list(hi556, reg_list);
@@ -1021,6 +1049,7 @@ static int hi556_start_streaming(struct hi556 *hi556)
 		return ret;
 	}
 
+ctrls:
 	ret = __v4l2_ctrl_handler_setup(hi556->sd.ctrl_handler);
 	if (ret)
 		return ret;
@@ -1439,9 +1468,16 @@ static const struct acpi_device_id hi556_acpi_ids[] = {
 MODULE_DEVICE_TABLE(acpi, hi556_acpi_ids);
 #endif
 
+static const struct of_device_id hi556_of_match[] = {
+	{ .compatible = "hynix,hi556" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, hi556_of_match);
+
 static struct i2c_driver hi556_i2c_driver = {
 	.driver = {
 		.name = "hi556",
+		.of_match_table = hi556_of_match,
 		.acpi_match_table = ACPI_PTR(hi556_acpi_ids),
 		.pm = pm_sleep_ptr(&hi556_pm_ops),
 	},
