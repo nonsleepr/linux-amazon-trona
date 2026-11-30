@@ -1279,7 +1279,8 @@
 			hi556_ep: endpoint {
 				remote-endpoint = <&seninf_in0_ep>;
 				data-lanes = <1 2>;
-				link-frequencies = /bits/ 64 <440000000>;
+				/* 880, 440 and 220 Mbps/lane: full-size, 1280x720 and 640x480@120 modes */
+				link-frequencies = /bits/ 64 <440000000 220000000 110000000>;
 			};
 		};
 	};

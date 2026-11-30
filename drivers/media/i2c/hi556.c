@@ -77,7 +77,9 @@
 #define HI556_PIXEL_ARRAY_HEIGHT	1944U
 
 enum {
-	HI556_LINK_FREQ_437MHZ_INDEX,
+	HI556_LINK_FREQ_437MHZ_INDEX,		/* 880 Mbps/lane: the 2592-wide modes */
+	HI556_LINK_FREQ_220MHZ_INDEX,		/* 440 Mbps/lane: 1280x720 */
+	HI556_LINK_FREQ_110MHZ_INDEX,		/* 220 Mbps/lane: 640x480 at 120 fps */
 };
 
 struct hi556_reg {
@@ -118,13 +120,21 @@ struct hi556_mode {
 
 	/* Sensor register settings for this resolution */
 	const struct hi556_reg_list reg_list;
+
+	/*
+	 * Amazon's register set for this mode (written after hi556_vendor_init). Modes
+	 * with vendor_only have no mainline equivalent; the others use it when the
+	 * vendor_regs parameter is set.
+	 */
+	const struct hi556_reg_list *vendor_list;
+	bool vendor_only;
 };
 
 #include "hi556_vendor_regs.h"
 
 static bool vendor_regs = true;
 module_param(vendor_regs, bool, 0644);
-MODULE_PARM_DESC(vendor_regs, "program the sensor with Amazon's register tables (2592x1944 only) instead of the mainline ones");
+MODULE_PARM_DESC(vendor_regs, "program the 2592x1944 mode with Amazon's register tables instead of the mainline ones (the 1280x720 and 640x480 modes always use them)");
 
 #define to_hi556(_sd) container_of(_sd, struct hi556, sd)
 
@@ -546,6 +556,8 @@ static const char * const hi556_test_pattern_menu[] = {
 
 static const s64 link_freq_menu_items[] = {
 	HI556_LINK_FREQ_437MHZ,
+	220000000ULL,
+	110000000ULL,
 };
 
 static const struct hi556_link_freq_config link_freq_configs[] = {
@@ -555,6 +567,26 @@ static const struct hi556_link_freq_config link_freq_configs[] = {
 			.regs = mipi_data_rate_874mbps,
 		}
 	}
+};
+
+static const struct hi556_reg_list hi556_vendor_init_list = {
+	.num_of_regs = ARRAY_SIZE(hi556_vendor_init),
+	.regs = hi556_vendor_init,
+};
+
+static const struct hi556_reg_list hi556_vendor_list_2592x1944 = {
+	.num_of_regs = ARRAY_SIZE(hi556_vendor_2592x1944),
+	.regs = hi556_vendor_2592x1944,
+};
+
+static const struct hi556_reg_list hi556_vendor_list_1280x720 = {
+	.num_of_regs = ARRAY_SIZE(hi556_vendor_1280x720),
+	.regs = hi556_vendor_1280x720,
+};
+
+static const struct hi556_reg_list hi556_vendor_list_640x480 = {
+	.num_of_regs = ARRAY_SIZE(hi556_vendor_640x480),
+	.regs = hi556_vendor_640x480,
 };
 
 static const struct hi556_mode supported_modes[] = {
@@ -575,6 +607,7 @@ static const struct hi556_mode supported_modes[] = {
 			.regs = mode_2592x1944_regs,
 		},
 		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
+		.vendor_list = &hi556_vendor_list_2592x1944,
 	},
 	{
 		.width = HI556_PIXEL_ARRAY_WIDTH,
@@ -629,6 +662,44 @@ static const struct hi556_mode supported_modes[] = {
 			.regs = mode_1296x722_regs,
 		},
 		.link_freq_index = HI556_LINK_FREQ_437MHZ_INDEX,
+	},
+	/*
+	 * Amazon's high-speed modes (from the vendor driver of the Fire HD 10). The sensor bins the
+	 * 2592x1944 array: 2x2 for 1280x720 (crop 2560x1440), 4x4 for 640x480 (crop 2560x1920).
+	 * Same 176 MHz pixel clock and 2816-pixel lines as the full mode, so the frame rate is set by
+	 * the frame length: 2083 lines = 30 fps, 520 lines = 120.2 fps.
+	 */
+	{
+		.width = 1280,
+		.height = 720,
+		.crop = {
+			.left = 16,
+			.top = 252,
+			.width = 2560,
+			.height = 1440
+		},
+		.fll_def = 0x823,
+		.fll_min = 760,
+		.llp = 0x0b00,
+		.link_freq_index = HI556_LINK_FREQ_220MHZ_INDEX,
+		.vendor_list = &hi556_vendor_list_1280x720,
+		.vendor_only = true,
+	},
+	{
+		.width = 640,
+		.height = 480,
+		.crop = {
+			.left = 16,
+			.top = 12,
+			.width = 2560,
+			.height = 1920
+		},
+		.fll_def = 520,
+		.fll_min = 520,
+		.llp = 0x0b00,
+		.link_freq_index = HI556_LINK_FREQ_110MHZ_INDEX,
+		.vendor_list = &hi556_vendor_list_640x480,
+		.vendor_only = true,
 	},
 };
 
@@ -1018,26 +1089,18 @@ static int hi556_get_selection(struct v4l2_subdev *sd,
 static int hi556_start_streaming(struct hi556 *hi556)
 {
 	const struct hi556_reg_list *reg_list;
+	const struct hi556_mode *mode;
 	int link_freq_index, ret;
 
 	ret = hi556_identify_module(hi556);
 	if (ret)
 		return ret;
 
-	if (vendor_regs && hi556->cur_mode->width == HI556_PIXEL_ARRAY_WIDTH &&
-	    hi556->cur_mode->height == HI556_PIXEL_ARRAY_HEIGHT) {
-		const struct hi556_reg_list init = {
-			.num_of_regs = ARRAY_SIZE(hi556_vendor_init),
-			.regs = hi556_vendor_init,
-		};
-		const struct hi556_reg_list mode = {
-			.num_of_regs = ARRAY_SIZE(hi556_vendor_2592x1944),
-			.regs = hi556_vendor_2592x1944,
-		};
-
-		ret = hi556_write_reg_list(hi556, &init);
+	mode = hi556->cur_mode;
+	if (mode->vendor_list && (mode->vendor_only || vendor_regs)) {
+		ret = hi556_write_reg_list(hi556, &hi556_vendor_init_list);
 		if (!ret)
-			ret = hi556_write_reg_list(hi556, &mode);
+			ret = hi556_write_reg_list(hi556, mode->vendor_list);
 		if (ret) {
 			dev_err(hi556->dev, "failed to set vendor registers\n");
 			return ret;

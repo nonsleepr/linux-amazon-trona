@@ -28,7 +28,11 @@
 
 #define SENINF_TIMESTAMP_STEP		0x67
 #define SENINF_SETTLE_DELAY		0x15
-#define SENINF_HS_TRAIL_PARAMETER	0x8
+/*
+ * 8 is enough above 400 Mbps/lane but the 220 Mbps/lane 640x480@120 mode of the HI556 needs 24..128
+ * (frames drop or the CAMSV IMGO overruns below 24): 64 works for every mode.
+ */
+#define SENINF_HS_TRAIL_PARAMETER	0x40
 
 #define SENINF_MAX_NUM_INPUTS		4
 #define SENINF_MAX_NUM_OUTPUTS		6

@@ -5,7 +5,9 @@
  * Written for the front camera of the Amazon Fire HD 10 (2021, "trona"). Register
  * values, power sequence and paging scheme come from Amazon's vendor kernel driver
  * (drivers/misc/mediatek/imgsensor ... ov02b_mipi_raw, GPL). Single mode:
- * 1600x1200 @ ~30 fps, 24 MHz MCLK, 660 Mbps on one lane.
+ * 24 MHz MCLK, 660 Mbps on one lane, 66 Mpix/s. Modes: 1600x1200 at 30 fps and the vendor
+ * high-speed mode, a centred 1280x720 crop at up to 49.7 fps (Amazon's table says 60 fps with 1446-clock
+ * lines, but no register shortens the line: it stays 1792 clocks, so 741 lines is the shortest frame).
  */
 
 #include <linux/clk.h>
@@ -44,11 +46,10 @@
 #define OV02B10_REG_STREAM_SYNC		0xfb
 #define OV02B10_REG_TEST_PATTERN	0x81
 
-#define OV02B10_WIDTH			1600
+#define OV02B10_WIDTH			1600	/* full window */
 #define OV02B10_HEIGHT			1200
-#define OV02B10_HTS			1792
-#define OV02B10_VTS			1221	/* vblank 21 -> ~30 fps at 66 Mpix/s */
-#define OV02B10_VBLANK_MIN		(OV02B10_VTS - OV02B10_HEIGHT)
+/* the sensor's frame is height + 21 lines + the dummy lines of page 1 reg 0x14/0x15 */
+#define OV02B10_VBLANK_MIN		21
 #define OV02B10_VBLANK_MAX		(0x7fff + OV02B10_VBLANK_MIN)
 #define OV02B10_EXPOSURE_MIN		1
 #define OV02B10_EXPOSURE_MARGIN		4
@@ -70,6 +71,16 @@ struct ov02b10_reg {
 	u8 val;
 };
 
+struct ov02b10_mode {
+	u32 width;
+	u32 height;
+	u32 hts;
+	u32 vblank_def;			/* vblank for the nominal frame rate */
+	struct v4l2_rect crop;
+	const struct ov02b10_reg *regs;	/* written after the init table */
+	unsigned int num_regs;
+};
+
 struct ov02b10 {
 	struct device *dev;
 	struct clk *xvclk;
@@ -84,6 +95,9 @@ struct ov02b10 {
 	struct v4l2_mbus_framefmt fmt;
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
+	const struct ov02b10_mode *cur_mode;
 };
 
 static inline struct ov02b10 *to_ov02b10(struct v4l2_subdev *sd)
@@ -192,6 +206,41 @@ static const struct ov02b10_reg ov02b10_init_regs[] = {
 	{0x05, 0x10},
 	{0x07, 0x20},
 	{0x09, 0xb0},
+};
+
+/*
+ * Vendor "hs_video" table: a centred 1280x720 window (page 1 0x02-0x09: start x/y, width / 2,
+ * height; page 0 0x4f-0x52: output size). The vendor table's dummy-line and latch writes at the
+ * end are left to the vblank control, which writes the frame length for this mode.
+ */
+static const struct ov02b10_reg ov02b10_720p_regs[] = {
+	{0xfd, 0x01},
+	{0x02, 0x00}, {0x03, 0xc0},
+	{0x04, 0x01}, {0x05, 0x00},
+	{0x06, 0x02}, {0x07, 0x80},
+	{0x08, 0x02}, {0x09, 0xd0},
+	{0xfd, 0x00},
+	{0x4f, 0x05}, {0x50, 0x00},
+	{0x51, 0x02}, {0x52, 0xd0},
+};
+
+static const struct ov02b10_mode supported_modes[] = {
+	{
+		.width = 1600,
+		.height = 1200,
+		.hts = 1792,
+		.vblank_def = 21,		/* 1221 lines: 30.2 fps */
+		.crop = { 0, 0, 1600, 1200 },
+	},
+	{
+		.width = 1280,
+		.height = 720,
+		.hts = 1792,
+		.vblank_def = 21,		/* 741 lines: 49.7 fps */
+		.crop = { 160, 240, 1280, 720 },
+		.regs = ov02b10_720p_regs,
+		.num_regs = ARRAY_SIZE(ov02b10_720p_regs),
+	},
 };
 
 static const char * const ov02b10_test_pattern_menu[] = {
@@ -368,7 +417,7 @@ static int ov02b10_set_ctrl(struct v4l2_ctrl *ctrl)
 	int ret;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
-		s64 max_expo = OV02B10_HEIGHT + ctrl->val - OV02B10_EXPOSURE_MARGIN;
+		s64 max_expo = s->cur_mode->height + ctrl->val - OV02B10_EXPOSURE_MARGIN;
 
 		__v4l2_ctrl_modify_range(s->exposure, s->exposure->minimum, max_expo,
 					 s->exposure->step, s->exposure->default_value);
@@ -425,12 +474,19 @@ static int ov02b10_initialize_controls(struct ov02b10 *s)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0, pixel_rate, 1, pixel_rate);
-	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK, OV02B10_HTS - OV02B10_WIDTH,
-			  OV02B10_HTS - OV02B10_WIDTH, 1, OV02B10_HTS - OV02B10_WIDTH);
-	v4l2_ctrl_new_std(handler, &ov02b10_ctrl_ops, V4L2_CID_VBLANK, OV02B10_VBLANK_MIN,
-			  OV02B10_VBLANK_MAX, 1, OV02B10_VBLANK_MIN);
+	s->hblank = v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK,
+				      s->cur_mode->hts - s->cur_mode->width,
+				      s->cur_mode->hts - s->cur_mode->width, 1,
+				      s->cur_mode->hts - s->cur_mode->width);
+	if (s->hblank)
+		s->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s->vblank = v4l2_ctrl_new_std(handler, &ov02b10_ctrl_ops, V4L2_CID_VBLANK,
+				      OV02B10_VBLANK_MIN, OV02B10_VBLANK_MAX, 1,
+				      s->cur_mode->vblank_def);
 	s->exposure = v4l2_ctrl_new_std(handler, &ov02b10_ctrl_ops, V4L2_CID_EXPOSURE,
-					OV02B10_EXPOSURE_MIN, OV02B10_VTS - OV02B10_EXPOSURE_MARGIN,
+					OV02B10_EXPOSURE_MIN,
+					s->cur_mode->height + s->cur_mode->vblank_def -
+					OV02B10_EXPOSURE_MARGIN,
 					1, OV02B10_EXPOSURE_DEF);
 	v4l2_ctrl_new_std(handler, &ov02b10_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  OV02B10_GAIN_MIN, OV02B10_GAIN_MAX, 1, OV02B10_GAIN_DEF);
@@ -458,10 +514,10 @@ static int ov02b10_initialize_controls(struct ov02b10 *s)
 	return 0;
 }
 
-static void ov02b10_fill_fmt(struct v4l2_mbus_framefmt *fmt)
+static void ov02b10_fill_fmt(const struct ov02b10_mode *mode, struct v4l2_mbus_framefmt *fmt)
 {
-	fmt->width = OV02B10_WIDTH;
-	fmt->height = OV02B10_HEIGHT;
+	fmt->width = mode->width;
+	fmt->height = mode->height;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 }
@@ -471,6 +527,8 @@ static int ov02b10_set_fmt(struct v4l2_subdev *sd, const struct v4l2_subdev_clie
 {
 	struct ov02b10 *s = to_ov02b10(sd);
 	struct v4l2_mbus_framefmt *mbus_fmt = &fmt->format;
+	const struct ov02b10_mode *mode;
+	s64 exp_max;
 	int ret = 0;
 
 	mutex_lock(&s->mutex);
@@ -479,13 +537,29 @@ static int ov02b10_set_fmt(struct v4l2_subdev *sd, const struct v4l2_subdev_clie
 		goto out;
 	}
 
-	/* Only one mode */
+	mode = v4l2_find_nearest_size(supported_modes, ARRAY_SIZE(supported_modes), width, height,
+				      mbus_fmt->width, mbus_fmt->height);
 	mbus_fmt->code = s->fmt.code;
-	ov02b10_fill_fmt(mbus_fmt);
-	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+	ov02b10_fill_fmt(mode, mbus_fmt);
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		*v4l2_subdev_state_get_format(sd_state, 0) = *mbus_fmt;
-	else
-		s->fmt = *mbus_fmt;
+		goto out;
+	}
+
+	s->fmt = *mbus_fmt;
+	if (mode == s->cur_mode)
+		goto out;
+
+	s->cur_mode = mode;
+	/* new blanking limits, and back to the nominal frame rate of the mode */
+	__v4l2_ctrl_modify_range(s->hblank, mode->hts - mode->width, mode->hts - mode->width, 1,
+				 mode->hts - mode->width);
+	__v4l2_ctrl_modify_range(s->vblank, OV02B10_VBLANK_MIN, OV02B10_VBLANK_MAX, 1,
+				 mode->vblank_def);
+	__v4l2_ctrl_s_ctrl(s->vblank, mode->vblank_def);
+	exp_max = mode->height + mode->vblank_def - OV02B10_EXPOSURE_MARGIN;
+	__v4l2_ctrl_modify_range(s->exposure, s->exposure->minimum, exp_max, 1,
+				 min_t(s64, OV02B10_EXPOSURE_DEF, exp_max));
 out:
 	mutex_unlock(&s->mutex);
 	return ret;
@@ -501,7 +575,7 @@ static int ov02b10_get_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_
 		fmt->format = *v4l2_subdev_state_get_format(sd_state, fmt->pad);
 	} else {
 		fmt->format = s->fmt;
-		ov02b10_fill_fmt(&fmt->format);
+		ov02b10_fill_fmt(s->cur_mode, &fmt->format);
 	}
 	mutex_unlock(&s->mutex);
 	return 0;
@@ -519,10 +593,10 @@ static int ov02b10_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_sta
 static int ov02b10_enum_frame_sizes(struct v4l2_subdev *sd, struct v4l2_subdev_state *sd_state,
 				    struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index)
+	if (fse->index >= ARRAY_SIZE(supported_modes))
 		return -EINVAL;
-	fse->min_width = fse->max_width = OV02B10_WIDTH;
-	fse->min_height = fse->max_height = OV02B10_HEIGHT;
+	fse->min_width = fse->max_width = supported_modes[fse->index].width;
+	fse->min_height = fse->max_height = supported_modes[fse->index].height;
 	return 0;
 }
 
@@ -530,8 +604,14 @@ static int ov02b10_get_selection(struct v4l2_subdev *sd, const struct v4l2_subde
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_selection *sel)
 {
+	struct ov02b10 *s = to_ov02b10(sd);
+
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP:
+		mutex_lock(&s->mutex);
+		sel->r = s->cur_mode->crop;
+		mutex_unlock(&s->mutex);
+		return 0;
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 	case V4L2_SEL_TGT_NATIVE_SIZE:
@@ -549,7 +629,7 @@ static int ov02b10_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 {
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_TRY,
-		.format = { .width = OV02B10_WIDTH, .height = OV02B10_HEIGHT },
+		.format = { .width = supported_modes[0].width, .height = supported_modes[0].height },
 	};
 
 	return ov02b10_set_fmt(sd, NULL, sd_state, &fmt);
@@ -562,6 +642,12 @@ static int __ov02b10_start_stream(struct ov02b10 *s)
 	ret = ov02b10_write_array(s, ov02b10_init_regs, ARRAY_SIZE(ov02b10_init_regs));
 	if (ret)
 		return ret;
+
+	if (s->cur_mode->regs) {
+		ret = ov02b10_write_array(s, s->cur_mode->regs, s->cur_mode->num_regs);
+		if (ret)
+			return ret;
+	}
 
 	ret = __v4l2_ctrl_handler_setup(s->subdev.ctrl_handler);
 	if (ret)
@@ -723,6 +809,7 @@ static int ov02b10_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
 	mutex_init(&s->mutex);
+	s->cur_mode = &supported_modes[0];
 
 	ret = ov02b10_initialize_controls(s);
 	if (ret)
