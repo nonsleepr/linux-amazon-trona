@@ -4,6 +4,7 @@
  * Author: Xudong Chen <xudong.chen@mediatek.com>
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -85,6 +86,12 @@
 #define I2C_CONTROL_WRAPPER             (0x1 << 0)
 
 #define I2C_DRV_NAME		"i2c-mt65xx"
+
+/* Amazon camera buses, see mtk_i2c_leave_multi_channel() */
+#define MTK_SIP_KERNEL_I2C_SEC_WRITE	0xc20002a0
+#define I2C_SEC_OFFSET_MULTI_DMA	0xf8c
+#define I2C_SEC_OFFSET_ROLLBACK		0xf98
+#define I2C_FIFO_MAX_LEN		8
 
 /**
  * enum i2c_mt65xx_clks - Clocks enumeration for MT65XX I2C
@@ -297,6 +304,8 @@ struct mtk_i2c {
 	struct clk_bulk_data clocks[I2C_MT65XX_CLK_MAX]; /* clocks for i2c */
 	bool have_pmic;			/* can use i2c pins from PMIC */
 	bool use_push_pull;		/* IO config push-pull mode */
+	bool vendor_mch;		/* firmware left the bus in multi-channel mode */
+	u32 vendor_mch_id;		/* bus id for the SiP call that leaves it */
 
 	u16 irq_stat;			/* interrupt status */
 	unsigned int clk_src_div;
@@ -1007,6 +1016,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	u8 *dma_wr_buf = NULL;
 	dma_addr_t rpaddr = 0;
 	dma_addr_t wpaddr = 0;
+	bool use_fifo;
 	int ret;
 
 	i2c->irq_stat = 0;
@@ -1038,8 +1048,22 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			       OFFSET_DEBUGCTRL);
 	}
 
+	use_fifo = i2c->vendor_mch && msgs->len <= I2C_FIFO_MAX_LEN &&
+		   (i2c->op != I2C_MASTER_WRRD || (msgs + 1)->len <= I2C_FIFO_MAX_LEN);
+
 	control_reg = mtk_i2c_readw(i2c, OFFSET_CONTROL) &
 			~(I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS);
+	if (i2c->vendor_mch) {
+		/* the FIFO path runs with the DMA engine off; restore it for DMA transfers */
+		if (use_fifo)
+			control_reg &= ~(I2C_CONTROL_DMA_EN | I2C_CONTROL_DMAACK_EN |
+					 I2C_CONTROL_ASYNC_MODE);
+		else if (i2c->dev_comp->dma_sync)
+			control_reg |= I2C_CONTROL_DMA_EN | I2C_CONTROL_DMAACK_EN |
+				       I2C_CONTROL_ASYNC_MODE;
+		else
+			control_reg |= I2C_CONTROL_DMA_EN;
+	}
 	if ((i2c->speed_hz > I2C_MAX_FAST_MODE_PLUS_FREQ) || (left_num >= 1))
 		control_reg |= I2C_CONTROL_RS;
 
@@ -1075,6 +1099,15 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	} else {
 		mtk_i2c_writew(i2c, msgs->len, OFFSET_TRANSFER_LEN);
 		mtk_i2c_writew(i2c, num, OFFSET_TRANSAC_LEN);
+	}
+
+	if (use_fifo) {
+		u16 k;
+
+		if (i2c->op != I2C_MASTER_RD)
+			for (k = 0; k < msgs->len; k++)
+				mtk_i2c_writew(i2c, msgs->buf[k], OFFSET_DATA_PORT);
+		goto start;
 	}
 
 	if (i2c->dev_comp->apdma_sync) {
@@ -1185,6 +1218,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 
 	writel(I2C_DMA_START_EN, i2c->pdmabase + OFFSET_EN);
 
+start:
 	if (!i2c->auto_restart) {
 		start_reg = I2C_TRANSAC_START;
 	} else {
@@ -1200,6 +1234,28 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	/* Clear interrupt mask */
 	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
+
+	if (use_fifo) {
+		if (ret == 0) {
+			dev_dbg(i2c->dev, "addr: %x, fifo transfer timeout\n", msgs->addr);
+			i2c_dump_register(i2c);
+			mtk_i2c_init_hw(i2c);
+			return -ETIMEDOUT;
+		}
+		if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) {
+			dev_dbg(i2c->dev, "addr: %x, transfer ACK error\n", msgs->addr);
+			mtk_i2c_init_hw(i2c);
+			return -ENXIO;
+		}
+		if (i2c->op != I2C_MASTER_WR) {
+			struct i2c_msg *rm = i2c->op == I2C_MASTER_RD ? msgs : msgs + 1;
+			u16 k;
+
+			for (k = 0; k < rm->len; k++)
+				rm->buf[k] = mtk_i2c_readw(i2c, OFFSET_DATA_PORT);
+		}
+		return 0;
+	}
 
 	if (i2c->op == I2C_MASTER_WR) {
 		dma_unmap_single(i2c->dev, wpaddr,
@@ -1376,10 +1432,36 @@ static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 	i2c->have_pmic = of_property_read_bool(np, "mediatek,have-pmic");
 	i2c->use_push_pull =
 		of_property_read_bool(np, "mediatek,use-push-pull");
+	i2c->vendor_mch = !of_property_read_u32(np, "amazon,i2c-multi-channel-id",
+						&i2c->vendor_mch_id);
 
 	i2c_parse_fw_timings(i2c->dev, &i2c->timing_info, true);
 
 	return 0;
+}
+
+/*
+ * Amazon's boot firmware leaves some buses (Fire HD 10 2021: the camera buses i2c2 and i2c4) in
+ * multi-channel mode so that the camera control unit can share them: the channel-0 registers then
+ * read as zero and every transfer times out. The mode registers are secure; Amazon's kernel clears
+ * them through this SiP call on resume. In that configuration multi-byte TX DMA also stalls
+ * intermittently, so short transfers go through the FIFO, as Amazon's driver does by size.
+ * Both only apply to buses with the "amazon,i2c-multi-channel-id" property.
+ */
+
+static void mtk_i2c_leave_multi_channel(struct mtk_i2c *i2c)
+{
+	struct arm_smccc_res rollback, multi_dma;
+
+	if (!i2c->vendor_mch)
+		return;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_I2C_SEC_WRITE, i2c->vendor_mch_id,
+		      I2C_SEC_OFFSET_ROLLBACK, 1, 0, 0, 0, 0, &rollback);
+	arm_smccc_smc(MTK_SIP_KERNEL_I2C_SEC_WRITE, i2c->vendor_mch_id,
+		      I2C_SEC_OFFSET_MULTI_DMA, 0, 0, 0, 0, 0, &multi_dma);
+	dev_dbg(i2c->dev, "left multi-channel mode (id %u): %ld %ld\n",
+		i2c->vendor_mch_id, (long)rollback.a0, (long)multi_dma.a0);
 }
 
 static int mtk_i2c_probe(struct platform_device *pdev)
@@ -1485,6 +1567,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "clock enable failed!\n");
 		return ret;
 	}
+	mtk_i2c_leave_multi_channel(i2c);
 	mtk_i2c_init_hw(i2c);
 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
@@ -1542,6 +1625,7 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 		return ret;
 	}
 
+	mtk_i2c_leave_multi_channel(i2c);
 	mtk_i2c_init_hw(i2c);
 
 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
