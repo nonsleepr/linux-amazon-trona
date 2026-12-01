@@ -722,11 +722,14 @@
  * independent mainline MT8183 boards also in this tree -- kukui, evb and
  * pumpkin -- so it is SoC-fixed, not board routing).
  *
- * NOT verified on hardware yet: the cd-gpios polarity (GPIO_ACTIVE_LOW is
- * the common case for a normally-open SD cd switch, but the vendor DTB's
- * own flag cell for this property is ambiguous against its separate
- * legacy "cd_level" field) and whether vmch/vmc are actually populated on
- * this board revision. See wiki devices/fire-hd10-trona/microsd-mmc1.
+ * UPDATE 2026-11-30, confirmed live: CLK/CMD/DAT0-3 and vmch/vmc are all
+ * correct -- a real card identifies ("new high speed SDHC card", mmcblk1),
+ * formats, mounts, and survives unmount/remount with real file I/O. But
+ * cd-gpios never fired on insert (GPIO3's "cd" IRQ stayed at count 0
+ * through a full insert cycle; a manual mtk-msdc driver unbind/bind was
+ * needed to pick the card up). This board's microSD slot has no working
+ * card-detect switch on GPIO3 (either unpopulated or wired to something
+ * else) -- switched to `broken-cd` (poll instead of interrupt) below.
  */
 &mmc1 {
 	pinctrl-names = "default", "state_uhs";
@@ -735,7 +738,7 @@
 	bus-width = <4>;
 	max-frequency = <200000000>;
 	cap-sd-highspeed;
-	cd-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+	broken-cd;
 	vmmc-supply = <&mt6358_vmch_reg>;
 	vqmmc-supply = <&mt6358_vmc_reg>;
 	assigned-clocks = <&topckgen CLK_TOP_MUX_MSDC30_1>;
