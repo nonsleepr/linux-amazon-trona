@@ -77,30 +77,47 @@ do not upload to pmaports/linux-firmware/any public repo).
 ## Hardware support status
 
 See `~/Documents/wiki/personal/devices/fire-hd10-trona/index.md` for the
-authoritative, up-to-date table. Snapshot as of this writing:
+authoritative, up-to-date table (and per-feature notes with live evidence).
+Snapshot as of this writing (2026-12-01), everything on the currently
+flashed kernel unless noted:
 
 | Hardware | Status |
 |---|---|
-| Display, touchscreen, GPU (Panfrost, GLES 3.1), eMMC, backlight, RTC, watchdog | Working; glmark2 smooth, Firefox WebGL on the GPU |
-| USB (gadget/peripheral only, no OTG) | Working |
-| Wi-Fi (MT6630/MT6631 CONSYS) | **Working**, 5 GHz, autoconnects via NetworkManager |
-| Buttons (power + volume) | **Working** |
-| Battery/charger reporting (MT6358 gauge + MT6370 charger) | **Working**; charging current is whatever the source gives (500 mA on a PC port) |
-| Audio (MT6358 ADDA + 2-GPIO speaker amp) | Sound card registers; **audible output not yet tested** |
-| Accelerometer (STK8BA5x at 0x18) and light sensor (Lite-On at 0x53) | Nodes committed on `accel-buttons`; **not yet on the tablet** |
-| Bluetooth | Driver on `bt-wmt-hci` (vendor init, IDME address); **not yet on the tablet**, untested |
-| Type-C (MT6370 TCPC, sink-only) | On `typec-mt6370-tcpc`; **not yet on the tablet**. It does not change the charging limit by itself |
-| Suspend | **Not working yet**: `MT8183_SPM_SUSPEND` is off, deep suspend never exercised |
-| Idle power, thermal sensor | **Open**: `cpuidle.off=1`, no thermal zones; being worked on (`power-idle`, `thermal-gauge`) |
-| Camera | **Not feasible** - no MediaTek camera-capture driver exists upstream for MT8183; see `camera.md` |
-| MicroSD slot, vibration motor | Not yet investigated |
+| Display, touchscreen (FT8201), GPU (Panfrost, GLES 3.1), eMMC, backlight, RTC, watchdog | **Working**; glmark2 smooth, Firefox WebGL on the GPU, touch confirmed on real cold boots |
+| USB (gadget/peripheral only, no OTG) | **Working** (NCM + ACM, the device's main recovery/debug path -- deliberately kept, see wiki) |
+| microSD (`mmc1`) | **Working**: real card identifies/formats/mounts/round-trips I/O, auto-appears on cold boot. `cd-gpios` doesn't work on this unit's slot; shipped with `broken-cd` (poll) instead |
+| Wi-Fi (MT6630/MT6631 CONSYS) | **Working**, scans/connects real APs via NetworkManager |
+| Bluetooth (`btmtk_stp`) | **Working** (owner-confirmed); receive-sensitivity/eLNA question not fully re-checked across devices/distance |
+| Buttons (power + volume) | **Working**, bound in Hyprland (short press = lock, hold = power menu) |
+| Battery/charger (MT6358 gauge + MT6370 charger) | **Working**; AC-aware low-battery policy; a 32-bit `div_s64()` truncation bug in the coulomb-counter conversion is fixed (64-bit divisor) |
+| Audio (MT6358 ADDA + 2-GPIO speaker amp) | **Working**, audible output confirmed (an AFE clock-gate resume bug was fixed) |
+| Accelerometer (STK8BA50) + light sensor (Lite-On LTR-F216A) | **Working**, mount matrix measured, auto-rotation confirmed correct |
+| Type-C (MT6370 TCPC, sink-only) | **Working**: PD contracts negotiated (5 V/2 A+). OTG/data-role switching deliberately not implemented (this port is the only recovery transport) |
+| Cameras (rear HI556, front OV02B) | **Working**, out-of-tree (no mainline MT8183 camera/ISP support exists anywhere to build on): up to 2592x1944@30 / 640x480@120 rear, 1600x1200@30 / 1280x720@49.7 front, libcamera software ISP |
+| CPU idle (cpu-sleep, MCDI) | **On**, with a late-enable gate + panic/reboot safety net (one unexplained hang was caught in ~100 hunt boots; mechanism unproven, net ships instead of a fix) |
+| Thermal sensors | **Working**, 8 zones |
+| True suspend-to-RAM (deep suspend via SPM) | **Not shipped**: `CONFIG_MT8183_SPM_SUSPEND=y` and the driver are in-tree (inert until `deep_suspend=1` at runtime) but deep suspend itself hangs with no wake path and was never made to work reliably; screen-off + cpu idle is used instead, `mem_sleep` forced to `s2idel` as a safety net |
+| NFC, GPS/GNSS, vibration motor | **Not present on this hardware** (confirmed via the public spec sheet) -- do not chase these |
 
 ## Branches
 
-- `device-amazon-trona` - main integration branch (this one).
-- `wifi-consys`, `audio-adda` - merged. `accel-buttons` is merged up to the
-  i2c1 enablement; its later light-sensor and accelerometer nodes are not.
-- Not merged yet, all build-validated: `bt-wmt-hci`, `typec-mt6370-tcpc`,
-  `accel-buttons` (later commits), `power-idle`, `thermal-gauge`.
-- The next flashed kernel should merge all of them and fix the boot script
-  (a leftover `/init` subshell spins at ~50% of a core after `switch_root`).
+Only two now: **`device-amazon-trona`** (the fork's default/main branch) and
+**`microsd`**, currently pointing at the same commit -- `microsd` is where
+new feature work continues, `device-amazon-trona` is fast-forwarded to it at
+each stable checkpoint. Every other branch that used to exist here
+(`accel-buttons`, `audio-adda`, `audio-fix`, `bt-wmt-hci`, `camera-q`,
+`combined-bringup`, `fix-boot-errors`, `mcdi-hang-fix`, `nixos-kernel`,
+`panfrost-js-fault`, `power-idle`, `suspend-spm`, `suspend-svs`,
+`thermal-gauge`, `touch-safe-panel`, `touch-safe-panel-q`, `trona-release`,
+`typec-mt6370-tcpc`, `wifi-consys`) was deleted 2026-12-01 after verifying
+every one is either a pure ancestor of `microsd` (so its commits remain
+permanently reachable through it) or fully superseded by equivalent content
+already on `microsd` (confirmed by diffing the actual files, not just commit
+ancestry -- e.g. `suspend-svs`'s SPM driver, sysirq fix and SVS resume fix
+are byte-identical to what's already on `microsd`). The one branch that held
+real unmerged content (`panfrost-js-fault`, a GPU-fault debug aid) was
+cherry-picked onto `microsd` first. If you ever need an old named branch's
+exact commit, every SHA referenced above or in the wiki still works with
+`git checkout <sha>` as long as `microsd`/`device-amazon-trona` exist.
+`nix-config`'s kernel pin (`hosts/trona/boot/kernel/src.nix`) is unaffected
+by any of this: it pins an exact commit hash, not a branch tip.
