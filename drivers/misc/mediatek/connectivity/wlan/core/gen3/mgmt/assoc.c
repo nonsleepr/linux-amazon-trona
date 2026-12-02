@@ -298,11 +298,26 @@ assocGenerateConnIE(IN P_ADAPTER_T prAdapter, IN P_STA_RECORD_T prStaRec, IN OUT
 	PUINT_8 pucBuffer, cp;
 	UINT_16 u2Offset;
 	BOOLEAN fgUseConnRsnIE;
+	BOOLEAN fgOmitRsnxIE;
+	P_BSS_DESC_T prTargetBssDesc;
 
 	if (!prConnSettings->u2AssocIeLen)
 		return;
 
 	fgUseConnRsnIE = assocUseConnRsnIE(prAdapter, prStaRec);
+
+	/*
+	 * wpa_supplicant always appends its own RSNXE (SAE H2E/PK capability) to
+	 * the connect IEs, whether or not the target AP's own beacon carries one
+	 * (its sme.c association path omits the RSNXE in that case - see
+	 * BSS_DESC_T::fgIERSNX's comment in scan.h - but the driver-SME-offload
+	 * IE-building path it uses for this port does not). Some APs reject the
+	 * (Re)Association Request with WLAN_STATUS_INVALID_RSNIE when the STA's
+	 * RSNXE has no counterpart in the AP's own beacon, even past a completed
+	 * SAE exchange that never used H2E. Match what the AP itself advertises.
+	 */
+	prTargetBssDesc = scanSearchBssDescByBssid(prAdapter, prStaRec->aucMacAddr);
+	fgOmitRsnxIE = prTargetBssDesc && !prTargetBssDesc->fgIERSNX;
 
 	pucBuffer = (PUINT_8) ((ULONG) prMsduInfo->prPacket + (ULONG) prMsduInfo->u2FrameLength);
 	cp = pucBuffer;
@@ -312,6 +327,10 @@ assocGenerateConnIE(IN P_ADAPTER_T prAdapter, IN P_STA_RECORD_T prStaRec, IN OUT
 			continue;
 		if (IE_ID(pucIE) == ELEM_ID_RSN && !fgUseConnRsnIE)
 			continue;
+		if (IE_ID(pucIE) == ELEM_ID_RSNX && fgOmitRsnxIE) {
+			DBGLOG(SAA, INFO, "SAE: omitting our RSNXE, AP has none of its own\n");
+			continue;
+		}
 
 		kalMemCopy(cp, pucIE, IE_SIZE(pucIE));
 		cp += IE_SIZE(pucIE);

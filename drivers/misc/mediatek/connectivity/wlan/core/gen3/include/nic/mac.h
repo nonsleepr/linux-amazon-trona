@@ -866,6 +866,7 @@
 #define ELEM_ID_VHT_OP                              192	/* VHT Operation information */
 #define ELEM_ID_WIDE_BAND_CHANNEL_SWITCH            194	/* Wide Bandwidth Channel Switch */
 #define ELEM_ID_OP_MODE                             199	/* Operation Mode Notification */
+#define ELEM_ID_RSNX                                244	/* RSN Extension (SAE H2E/PK capability) */
 #define ELEM_ID_RESERVED                            255	/* Reserved */
 
 /* 7.3.2.1 SSID element */
