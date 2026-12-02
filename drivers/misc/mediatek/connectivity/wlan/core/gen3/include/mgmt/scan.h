@@ -271,6 +271,22 @@ struct _BSS_DESC_T {
 #endif
 	BOOL fgIERSN;
 	BOOL fgIEWPA;
+	/*
+	 * ! \brief Whether this BSS's own beacon/probe response carried an RSNX
+	 * (RSN Extension) element. wpa_supplicant always appends its own RSNXE
+	 * (SAE H2E/PK capability) to the connect IEs it hands the driver,
+	 * whether or not the AP advertises one (its own sme.c association path
+	 * omits the RSNXE in that case, but the driver-SME-offload path this
+	 * port uses does not - see assocGenerateConnIE()). Some APs (seen on a
+	 * phone hotspot, WPA2/WPA3-Personal, no RSNX of its own) reject the
+	 * (Re)Association Request with WLAN_STATUS_INVALID_RSNIE (72) when the
+	 * STA includes an RSNX element consistency-checked against an AP that
+	 * has none of its own, even though the SAE authentication itself (loop
+	 * PWE, no H2E) completed successfully. Track AP RSNX presence here so
+	 * assocGenerateConnIE() can drop the STA's otherwise-unused RSNXE to
+	 * match what the AP actually advertises.
+	 */
+	BOOL fgIERSNX;
 
 	/* ! \brief RSN parameters selected for connection */
 	/*

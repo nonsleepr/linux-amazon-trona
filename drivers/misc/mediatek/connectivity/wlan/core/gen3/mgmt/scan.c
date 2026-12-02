@@ -1379,6 +1379,7 @@ P_BSS_DESC_T scanAddToBssDesc(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
 	prBssDesc->eSco = CHNL_EXT_SCN;
 	prBssDesc->fgIEWAPI = FALSE;
 	prBssDesc->fgIERSN = FALSE;
+	prBssDesc->fgIERSNX = FALSE;
 	prBssDesc->fgIEWPA = FALSE;
 	prBssDesc->eChannelWidth = CW_20_40MHZ;	/*Reset VHT OP IE relative settings */
 	prBssDesc->ucCenterFreqS1 = 0;
@@ -1479,6 +1480,13 @@ P_BSS_DESC_T scanAddToBssDesc(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
 				if (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2)
 					rsnCheckPmkidCache(prAdapter, prBssDesc);
 			}
+			break;
+
+		case ELEM_ID_RSNX:
+			/* Presence only matters here (see fgIERSNX's comment); no need to
+			 * parse the capability bitmap itself.
+			 */
+			prBssDesc->fgIERSNX = TRUE;
 			break;
 
 		case ELEM_ID_HT_CAP:
