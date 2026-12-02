@@ -86,7 +86,7 @@ flashed kernel unless noted:
 | Display, touchscreen (FT8201), GPU (Panfrost, GLES 3.1), eMMC, backlight, RTC, watchdog | **Working**; glmark2 smooth, Firefox WebGL on the GPU, touch confirmed on real cold boots |
 | USB (gadget/peripheral only, no OTG) | **Working** (NCM + ACM, the device's main recovery/debug path -- deliberately kept, see wiki) |
 | microSD (`mmc1`) | **Working**: real card identifies/formats/mounts/round-trips I/O, auto-appears on cold boot. `cd-gpios` doesn't work on this unit's slot; shipped with `broken-cd` (poll) instead |
-| Wi-Fi (MT6630/MT6631 CONSYS) | **Working**, scans/connects real APs via NetworkManager |
+| Wi-Fi (MT6630/MT6631 CONSYS) | **Working**, scans/connects real APs via NetworkManager, including WPA3/SAE (a strict-AP association bug -- unneeded RSNXE rejected with `WLAN_STATUS_INVALID_RSNIE` -- fixed and kexec-verified on hardware 2026-12-02, see `wifi-wpa3-rsnxe-fix-2026-12-02.md`) |
 | Bluetooth (`btmtk_stp`) | **Working** (owner-confirmed); receive-sensitivity/eLNA question not fully re-checked across devices/distance |
 | Buttons (power + volume) | **Working**, bound in Hyprland (short press = lock, hold = power menu) |
 | Battery/charger (MT6358 gauge + MT6370 charger) | **Working**; AC-aware low-battery policy; a 32-bit `div_s64()` truncation bug in the coulomb-counter conversion is fixed (64-bit divisor) |
@@ -101,10 +101,12 @@ flashed kernel unless noted:
 
 ## Branches
 
-Only two now: **`device-amazon-trona`** (the fork's default/main branch) and
-**`microsd`**, currently pointing at the same commit -- `microsd` is where
-new feature work continues, `device-amazon-trona` is fast-forwarded to it at
-each stable checkpoint. Every other branch that used to exist here
+**`device-amazon-trona`** (the fork's default/main branch) and **`microsd`**
+(where new feature work continues, fast-forwarded from `device-amazon-trona`
+at each stable checkpoint) plus **`wifi-wpa3-rsnx-fix`** (the WPA3/SAE
+association fix below, cherry-picked onto `microsd` 2026-12-02 and kept as
+its own branch too since it's independently useful/reviewable). Every other
+branch that used to exist here
 (`accel-buttons`, `audio-adda`, `audio-fix`, `bt-wmt-hci`, `camera-q`,
 `combined-bringup`, `fix-boot-errors`, `mcdi-hang-fix`, `nixos-kernel`,
 `panfrost-js-fault`, `power-idle`, `suspend-spm`, `suspend-svs`,
